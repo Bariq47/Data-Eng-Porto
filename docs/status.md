@@ -1,6 +1,6 @@
 # Status Proyek — Media Intelligence & Monitoring Data Pipeline
 
-> Terakhir diperbarui: 2026-11-04
+> Terakhir diperbarui: 2026-11-05
 > Sumber kebenaran arsitektur: `media_monitoring_pipeline_plan.md` (root).
 
 Dokumen ini mencatat **sampai tahap mana pekerjaan berjalan**. Perbarui setiap
@@ -13,7 +13,7 @@ kali menyelesaikan satu tahap.
 | 1 | Setup project & environment | ✅ Selesai |
 | 2 | Ingestion (RSS + GDELT) | ✅ Selesai |
 | 3 | Database & raw loading | 🟡 Sebagian |
-| 4 | Cleaning, dedup, categorization | 🔴 Belum |
+| 4 | Cleaning, dedup, categorization | 🟡 Sebagian |
 | 5 | Load staging & analytics | 🔴 Belum |
 | 6 | Orchestration Prefect | 🔴 Belum |
 | 7 | Dashboard & dokumentasi | 🟡 Sebagian |
@@ -128,13 +128,31 @@ analytics.daily_media_summary
 
 ------------------------------------------------------------------------
 
-## Tahap 4 — Cleaning, Dedup, Categorization 🔴
+## Tahap 4 — Cleaning, Dedup, Categorization 🟡
 
-Belum dimulai. Rencana ada di `media_monitoring_pipeline_plan.md` bagian 4.
+**Sudah:**
+
+- `transformation/cleaning.py`: `get_data()`, `clean_data()`,
+  `load_cleaned_data()`.
+- Validasi `title`/`article_url`, normalisasi sumber, dan konversi tanggal
+  GDELT → WIB.
+- `create_content_hash()` = SHA-256 dari `title|article_url` (NFKC,
+  lowercase, spasi dirapikan).
+- Dedup in-memory (`seen_hashes`) + `ON CONFLICT (content_hash) DO NOTHING`.
+- Hasil 2026-11-05: `staging.articles` **197 baris, 197 hash unik**
+  (ANTARA 84, CNN Indonesia 113; GDELT 0 karena 429).
+
+**Belum:**
+
+- Categorization rule-based: kolom `category` dan `keywords` masih `NULL`.
+- Backfill 197 baris staging yang sudah ada.
+- File masih di `transformation/`, belum dipindah ke `src/transformation/`.
 
 ## Tahap 5 — Load Staging & Analytics 🔴
 
-Belum dimulai. Perlu unique/upsert pada `content_hash`.
+Unique index `content_hash` sudah ada (`articles_content_hash_key`). Belum:
+menyertakan `category`/`keywords` saat load staging dan refresh
+`analytics.daily_media_summary` dengan upsert.
 
 ## Tahap 6 — Orchestration Prefect 🔴
 
@@ -160,11 +178,14 @@ Belum dimulai. `prefect` belum dipasang.
 
 ## Langkah berikutnya (urutan disarankan)
 
-1. Jalankan `main.py` end-to-end dan verifikasi isi `raw.articles`
-   (`SELECT source_name, count(*) FROM raw.articles GROUP BY 1;`).
-2. Lanjut tahap 4 (cleaning, validasi, dedup `content_hash`, categorization)
-   sesuai `media_monitoring_pipeline_plan.md` bagian 4.
-3. Tahap 5: tambah UNIQUE constraint pada `content_hash`, load ke `staging`
-   dan `analytics` dengan upsert.
-4. Rapikan struktur ke `src/database/`, `src/transformation/` (loader dan
-   transformasi masih di root `main.py`).
+1. Tahap 4c: implementasikan categorization + `keywords`, lalu backfill 197
+   baris `staging.articles` yang `category`-nya masih `NULL`.
+2. Tahap 5b: sertakan `category`/`keywords` pada load staging dan tetap
+   upsert via `ON CONFLICT (content_hash) DO NOTHING`.
+3. Tahap 5c: refresh `analytics.daily_media_summary` dengan upsert.
+4. Tahap 6: bungkus pipeline dengan Prefect.
+5. Tahap 7: dashboard Streamlit + `README.md`, `.gitignore`, `.env.example`.
+6. Perbaiki `extract_gdelt()` agar `ReadTimeout` ditangani dan RSS tetap
+   tersimpan walau GDELT gagal.
+7. Rapikan struktur ke `src/database/`, `src/transformation/` (loader dan
+   transformasi masih di root/`transformation/`).

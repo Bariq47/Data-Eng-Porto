@@ -1,8 +1,9 @@
 # Rencana ke Depan + Hint — Media Intelligence Pipeline
 
-> Dokumen ini menjejaskan **langkah selanjutnya** setelah Tahap 3 (raw loading),
-> lengkap dengan hint dan **code hint** untuk masing-masing. Tujuannya: Anda
-> menulis kodenya sendiri, dokumen ini hanya menuntun.
+> Dokumen ini merangkum **langkah selanjutnya** setelah Tahap 4a/4b (cleaning +
+> dedup), lengkap dengan hint dan **code hint** untuk masing-masing. Tujuannya:
+> Anda menulis kodenya sendiri, dokumen ini hanya menuntun.
+> Terakhir diperbarui: 2026-11-05.
 > Status aktual: lihat `docs/status.md`. Arsitektur: `media_monitoring_pipeline_plan.md`.
 
 ## Peta besar (dari plan)
@@ -12,12 +13,13 @@ extract_sources → load_raw_data → clean_and_standardize → deduplicate_arti
    → categorize_articles → validate_data → load_staging → refresh_analytics
 ```
 
-Tahap 1–2 ✅ selesai. Tahap 3 🟡 (raw loading sudah dikode; perlu dijalankan
-end-to-end). Sisa: Tahap 4–7.
+Tahap 1–3 ✅ (raw loading terverifikasi; GDELT masih sering 429).
+Tahap 4 🟡 — cleaning + dedup `content_hash` selesai, categorization belum.
+Sisa: Tahap 4c, 5, 6, 7.
 
 ------------------------------------------------------------------------
 
-## Langkah 0 — Verifikasi Tahap 3 (lakukan dulu, sebelum lanjut)
+## Langkah 0 — Verifikasi Tahap 3 ✅ (selesai 2026-11-05)
 
 Jalankan pipeline penuh, lalu cek DB.
 
@@ -38,17 +40,44 @@ GROUP BY source_name;
 - Ingat: menjalankan ulang akan **menambah baris** (tidak ada unique constraint
   di `raw.articles`) — ini wajar, bukan bug.
 
+**Hasil verifikasi 2026-11-05:**
+- `raw.articles`: 4 paket payload (satu baris = satu run/sumber).
+- `staging.articles`: **197 baris** — ANTARA 84, CNN Indonesia 113.
+- Semua 197 baris punya `content_hash` unik; `category` masih `NULL`.
+- GDELT masih 0 artikel karena 429 → isi staging saat ini hanya RSS.
+
 ------------------------------------------------------------------------
 
-## Tahap 4 — Cleaning, Dedup, Categorization
+## Ringkasan langkah selanjutnya (urut)
+
+1. **Tahap 4c — categorization + keywords.** Implementasikan
+   `categorization.py`, hitung `category` dan `keywords` untuk artikel baru,
+   lalu backfill 197 baris staging yang sudah ada.
+2. **Tahap 5b — load staging lengkap.** Sertakan `category` dan `keywords`
+   pada INSERT/UPDATE staging; tetap `ON CONFLICT (content_hash) DO NOTHING`.
+3. **Tahap 5c — refresh analytics.** Isi `analytics.daily_media_summary`
+   dari staging dengan upsert, filter `published_at IS NOT NULL`.
+4. **Tahap 6 — Prefect.** Bungkus alur extract → raw → clean → staging →
+   analytics jadi satu flow; retry untuk GDELT.
+5. **Tahap 7 — Dashboard & dokumentasi.** Streamlit + `README.md`,
+   `.gitignore`, `.env.example`.
+6. **Perbaikan GDELT (paralel).** Tangani `ReadTimeout` di
+   `extract_gdelt()` dan simpan hasil RSS walau GDELT gagal.
+
+------------------------------------------------------------------------
+
+## Tahap 4 — Cleaning, Dedup, Categorization 🟡
 
 Target: hasilkan `list[dict]` bersih + field `category` dan `content_hash`.
-Rekomendasi lokasi: `src/transformation/` (lihat hint struktur di akhir).
+**Lokasi aktual:** `transformation/cleaning.py` (belum dipindah ke `src/`).
+Rekomendasi target akhir: `src/transformation/` (lihat hint struktur di akhir).
 
-### 4a. Cleaning & validasi field wajib
+### 4a. Cleaning & validasi field wajib ✅
 
 - `title`, `article_url`, `source_name` tidak boleh kosong.
 - Normalisasi spasi, `strip()`.
+- **Status:** diimplementasikan di `transformation/cleaning.py`
+  (`clean_data()`), sudah menghasilkan 197 baris staging.
 
 ```python
 # src/transformation/cleaning.py
@@ -81,43 +110,64 @@ def clean_articles(articles):
 RSS juga. Jadi `article.get("url")` di atas hanya untuk jaga-jaga bila Anda
 memakai data mentah.
 
-### 4b. Dedup — `create_content_hash`
+### 4b. Dedup — `create_content_hash` ✅
 
-Plan menyarankan hash dari judul ternormalisasi. Ingat peringatan di plan:
-hash judul saja bisa salah anggap dua artikel berbeda sebagai duplikat.
+Plan menyarankan hash dari judul ternormalisasi, tetapi hash judul saja bisa
+salah menganggap dua artikel berbeda sebagai duplikat. Implementasi aktual
+memakai **judul + URL**:
 
 ```python
-# src/transformation/deduplication.py
+# transformation/cleaning.py
 import hashlib
 import re
+import unicodedata
 
-def create_content_hash(title):
-    normalized = re.sub(r"\s+", " ", title.strip().lower())
+_WS = re.compile(r"\s+")
+
+def _normalize(text):
+    text = unicodedata.normalize("NFKC", text or "")
+    return _WS.sub(" ", text.strip().lower())
+
+def create_content_hash(title, article_url):
+    normalized = f"{_normalize(title)}|{_normalize(article_url)}"
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
-def deduplicate_articles(articles):
-    seen = set()
-    unique = []
-    for a in articles:
-        h = create_content_hash(a["title"])
-        if h in seen:
-            continue
-        seen.add(h)
-        unique.append({**a, "content_hash": h})
-    return unique
 ```
+
+Di `clean_data()`, hash dihitung setelah `title`/`article_url` lolos validasi,
+lalu `seen_hashes` membuang duplikat dalam satu batch. Saat load:
+
+```sql
+INSERT INTO staging.articles
+    (source_name, title, description, article_url, published_at, content_hash)
+VALUES (%s, %s, %s, %s, %s, %s)
+ON CONFLICT (content_hash) DO NOTHING
+```
+
+**Hasil 2026-11-05:** 197 baris masuk, 197 `content_hash` unik.
 
 **Hint:**
 - `content_hash` panjangnya **64 hex** (SHA-256) — cocok dengan `VARCHAR(64)`.
-- Untuk versi lebih baik: gabungkan judul + sumber, atau URL ternormalisasi.
-- Dedup di sini bersifat *in-memory*; dedup terhadap DB (idempotensi) baru
-  muncul di Tahap 5 lewat `ON CONFLICT`.
+- Dedup *in-memory* mencegah duplikat dalam satu batch; dedup terhadap DB
+  (idempotensi saat dijalankan ulang) ditangani `ON CONFLICT`.
 
-### 4c. Categorization (rule-based)
+### 4c. Categorization (rule-based) ⬅ berikutnya
+
+Saat ini `category` dan `keywords` di `staging.articles` masih `NULL` untuk
+semua 197 baris. Langkah konkret:
+
+1. Buat `transformation/categorization.py` berisi `CATEGORY_KEYWORDS`,
+   `categorize_article()`, dan `extract_keywords()`.
+2. Panggil keduanya di `clean_data()` dan tambahkan `category` + `keywords`
+   ke dict hasil.
+3. Ubah INSERT staging agar menyertakan `category` dan `keywords`.
+4. Backfill baris lama dengan `UPDATE` (atau hapus staging lalu jalankan ulang
+   dari raw — aman karena `content_hash` unik).
+5. Verifikasi: `SELECT category, count(*) FROM staging.articles GROUP BY 1;`
+   tidak boleh ada `NULL`, dan kategori `"Lainnya"` wajar untuk artikel yang
+   tidak cocok.
 
 ```python
-# src/transformation/categorization.py
+# transformation/categorization.py
 CATEGORY_KEYWORDS = {
     "Infrastruktur": ["jalan", "jembatan", "pelabuhan", "proyek"],
     "Transportasi": ["kereta", "kapal", "penerbangan", "transportasi"],
@@ -168,9 +218,11 @@ def transform_articles(articles):
 
 ## Tahap 5 — Load Staging & Analytics
 
-### 5a. Tambah UNIQUE constraint pada `content_hash`
+### 5a. UNIQUE constraint `content_hash` ✅
 
-Plan/DBA Anda belum punya. **Wajib** untuk upsert. Jalankan sekali:
+Sudah ada di DB dan terverifikasi 2026-11-05 (index
+`articles_content_hash_key` pada `staging.articles(content_hash)`), jadi
+tidak perlu DDL lagi. Kalau di environment lain belum ada:
 
 ```sql
 ALTER TABLE staging.articles
@@ -178,7 +230,7 @@ ALTER TABLE staging.articles
 ```
 
 **Hint:** kalau tabel sudah ada isi duplikat, `ALTER` bisa gagal — bereskan
-dulu duplikatnya, atau buat index unik unik:
+dulu duplikatnya, atau buat index unik:
 ```sql
 CREATE UNIQUE INDEX IF NOT EXISTS staging_articles_content_hash_idx
     ON staging.articles (content_hash);
@@ -339,10 +391,14 @@ dashboard/          # app.py
 
 ## Checklist progres
 
-- [ ] Jalankan `main.py` end-to-end & verifikasi `raw.articles` (Tahap 3).
-- [ ] `src/transformation/`: cleaning, `create_content_hash`, categorization (Tahap 4).
-- [ ] Unique constraint `content_hash` (Tahap 5).
-- [ ] Loader `staging` + `analytics` dengan upsert (Tahap 5).
+- [x] Jalankan `main.py` end-to-end & verifikasi `raw.articles` (Tahap 3) —
+      GDELT masih 0 karena 429, RSS berhasil.
+- [x] Cleaning + `create_content_hash` + dedup + load staging (Tahap 4a/4b) —
+      197 baris, 197 hash unik.
+- [x] Unique constraint `content_hash` (Tahap 5a).
+- [ ] Categorization + keywords + backfill staging (Tahap 4c).
+- [ ] Loader staging menyertakan `category`/`keywords` (Tahap 5b).
+- [ ] Refresh `analytics.daily_media_summary` dengan upsert (Tahap 5c).
 - [ ] Prefect flow (Tahap 6).
 - [ ] Dashboard Streamlit + `README.md`, `.gitignore`, `.env.example` (Tahap 7).
 - [ ] `pip install pandas prefect streamlit` + `pip freeze > requirements.txt`.
