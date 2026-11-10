@@ -63,8 +63,8 @@ def clean_data(articles):
                 "description": article.get("description"),
                 "article_url": article_url,
                 "published_at": published_at,
-                "category": categorize_articles(title, article),
-                "keywords": extract_keyword(title, article),
+                "category": categorize_articles(title, article.get("description")),
+                "keywords": extract_keyword(title, article.get("description")),
                 "content_hash": content_hash
             })
     return cleaned_articles
@@ -91,6 +91,8 @@ def load_cleaned_data(conn, cleaned_articles):
                 )
             )
     conn.commit()
+
+
 
 if __name__ == "__main__":
     conn = get_connection()

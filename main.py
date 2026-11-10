@@ -37,6 +37,32 @@ def load_raw(conn, source_name, source_url, payload):
     conn.commit()
 
 
+def run_ingestion(conn, rss_only=False):
+    """Ambil data RSS + GDELT lalu simpan payload mentah ke raw.articles."""
+    rss_articles = extract_all_feeds()
+
+    if rss_only:
+        gdelt_raw, gdelt_articles = None, []
+        print("[main] mode --rss-only: GDELT tidak dipanggil.")
+    else:
+        # GDELT boleh gagal (rate limit 429) tanpa menggagalkan seluruh
+        # pipeline — RSS sudah dapat disimpan dulu.
+        try:
+            gdelt_raw = extract_gdelt()
+        except RuntimeError as exc:
+            print(f"[gdelt] dilewati: {exc}")
+            gdelt_raw = None
+        gdelt_articles = normalize_gdelt(gdelt_raw) if gdelt_raw is not None else []
+
+    # Simpan payload MENTAH per sumber (prinsip raw = data asli untuk audit).
+    load_raw(conn, "RSS", None, rss_articles)
+    if gdelt_raw is not None:
+        load_raw(conn, "GDELT", GDELT_URL, gdelt_raw)
+
+    print(f"RSS: {len(rss_articles)} | GDELT: {len(gdelt_articles)} "
+          f"| total seragam: {len(rss_articles) + len(gdelt_articles)}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Ingestion pipeline: RSS + GDELT -> raw.articles")
     parser.add_argument(
@@ -48,28 +74,6 @@ if __name__ == "__main__":
 
     conn = get_connection()
     try:
-        rss_articles = extract_all_feeds()
-
-        if args.rss_only:
-            gdelt_raw, gdelt_articles = None, []
-            print("[main] mode --rss-only: GDELT tidak dipanggil.")
-        else:
-            # GDELT boleh gagal (rate limit 429) tanpa menggagalkan seluruh
-            # pipeline — RSS sudah dapat disimpan dulu.
-            try:
-                gdelt_raw = extract_gdelt()
-            except RuntimeError as exc:
-                print(f"[gdelt] dilewati: {exc}")
-                gdelt_raw = None
-            gdelt_articles = normalize_gdelt(gdelt_raw) if gdelt_raw is not None else []
-
-        # Simpan payload MENTAH per sumber (prinsip raw = data asli untuk audit).
-        load_raw(conn, "RSS", None, rss_articles)
-        if gdelt_raw is not None:
-            load_raw(conn, "GDELT", GDELT_URL, gdelt_raw)
-
-        all_articles = rss_articles + gdelt_articles
-        print(f"RSS: {len(rss_articles)} | GDELT: {len(gdelt_articles)} "
-              f"| total seragam: {len(all_articles)}")
+        run_ingestion(conn, rss_only=args.rss_only)
     finally:
         conn.close()
